@@ -6,21 +6,35 @@ const { getDisputes, saveDisputes } = require('../services/disputeStore');
 const { logEvent } = require('../services/auditLogger');
 const aiModeration = require('../services/aiModeration');
 
-// Helper gửi Notification an toàn
-async function sendNotification(userId, title, message, type = 'dispute') {
+// Helper gửi Notification an toàn (sử dụng đúng cột content theo schema Supabase)
+async function sendNotification(userId, title, content) {
     try {
         if (supabase && userId) {
-            await supabase.from('notifications').insert([{
+            const { error } = await supabase.from('notifications').insert([{
                 user_id: userId,
                 title,
-                message,
-                type,
+                content,
                 is_read: false,
                 created_at: new Date().toISOString()
             }]);
+            if (error) {
+                console.warn('[Notification Insert Warning]:', error.message);
+            }
         }
     } catch (e) {
         console.warn('[Notification Warning]:', e.message);
+    }
+}
+
+// Helper ghi Sổ cái an toàn (không gọi .catch trực tiếp lên Supabase PostgrestFilterBuilder)
+async function safeInsertWalletLedger(entry) {
+    try {
+        const { error } = await supabase.from('wallet_ledger').insert([entry]);
+        if (error) {
+            console.warn('[Wallet Ledger Insert Warning]:', error.message);
+        }
+    } catch (e) {
+        console.warn('[Wallet Ledger Warning]:', e.message);
     }
 }
 
@@ -193,35 +207,56 @@ router.post('/api/admin/projects/resolve-dispute', async (req, res) => {
         const { data: job, error: jobErr } = await supabase.from('jobs').select('*').eq('id', job_id).single();
         if (jobErr || !job) throw new Error('Không tìm thấy dự án tương ứng.');
 
+        if (['cancelled', 'completed'].includes(job.status)) {
+            return res.status(400).json({ error: 'Tranh chấp của dự án này đã được phán quyết trước đó rồi!' });
+        }
+
         const { data: appData } = await supabase
             .from('job_applications')
             .select('freelancer_id')
             .eq('job_id', job_id)
             .eq('status', 'accepted')
-            .single();
+            .maybeSingle();
         if (!appData) throw new Error('Không tìm thấy Freelancer của hợp đồng này.');
 
         const client_id = job.client_id;
         const freelancer_id = appData.freelancer_id;
 
         // Tính tổng tiền Escrow còn lại chưa thanh toán
-        const { data: pendingMilestones } = await supabase
+        const { data: allMilestones, error: msErr } = await supabase
             .from('milestones')
-            .select('amount')
-            .eq('job_id', job_id)
-            .neq('status', 'PAID');
-        const amount = (pendingMilestones || []).reduce((sum, m) => sum + parseFloat(m.amount || 0), 0);
+            .select('id, amount, status')
+            .eq('job_id', job_id);
+        if (msErr) throw msErr;
 
-        const { data: clientWallet } = await supabase.from('wallets').select('*').eq('user_id', client_id).single();
-        const { data: freeWallet } = await supabase.from('wallets').select('*').eq('user_id', freelancer_id).single();
+        let amount = 0;
+        if (!allMilestones || allMilestones.length === 0) {
+            // Trường hợp tranh chấp ở giai đoạn planning trước khi chia mốc
+            amount = parseFloat(job.budget) || 0;
+        } else {
+            const pendingMilestones = allMilestones.filter(
+                m => !['PAID', 'APPROVED', 'CANCELLED'].includes(String(m.status || '').toUpperCase())
+            );
+            amount = pendingMilestones.reduce((sum, m) => sum + (parseFloat(m.amount) || 0), 0);
+        }
 
-        if (clientWallet && clientWallet.locked_balance < amount) {
-            throw new Error(`Số dư đóng băng không khớp! Chỉ còn ${clientWallet.locked_balance} Token nhưng yêu cầu xử lý ${amount} Token.`);
+        const { data: clientWallet, error: cwErr } = await supabase.from('wallets').select('*').eq('user_id', client_id).single();
+        if (cwErr && cwErr.code !== 'PGRST116') throw cwErr;
+        const { data: freeWallet, error: fwErr } = await supabase.from('wallets').select('*').eq('user_id', freelancer_id).single();
+        if (fwErr && fwErr.code !== 'PGRST116') throw fwErr;
+
+        const currentClientLocked = parseFloat(clientWallet?.locked_balance || 0);
+        const currentClientBalance = parseFloat(clientWallet?.balance || 0);
+        const currentFreeBalance = parseFloat(freeWallet?.balance || 0);
+
+        if (clientWallet && currentClientLocked < amount) {
+            throw new Error(`Số dư đóng băng không khớp! Chỉ còn ${currentClientLocked.toLocaleString('vi-VN')} Token nhưng yêu cầu xử lý ${amount.toLocaleString('vi-VN')} Token.`);
         }
 
         let verdictText = '';
         let clientRefundAmount = 0;
         let freelancerPayoutAmount = 0;
+        const ledgerEntries = [];
 
         if (winner === 'client') {
             // Khách hàng thắng: Hoàn 100% tiền chưa thanh toán về ví Khách
@@ -229,24 +264,26 @@ router.post('/api/admin/projects/resolve-dispute', async (req, res) => {
             verdictText = 'KHÁCH HÀNG THẮNG (Hoàn 100% tiền ký quỹ về ví Khách)';
 
             if (amount > 0 && clientWallet) {
-                await supabase.from('wallets').update({
-                    locked_balance: clientWallet.locked_balance - amount,
-                    balance: clientWallet.balance + amount
+                const { error: uwErr } = await supabase.from('wallets').update({
+                    locked_balance: currentClientLocked - amount,
+                    balance: currentClientBalance + amount
                 }).eq('user_id', client_id);
+                if (uwErr) throw new Error('Lỗi cập nhật ví Khách hàng: ' + uwErr.message);
 
-                // Ghi sổ cái Double-Entry Ledger
-                await supabase.from('wallet_ledger').insert([{
+                ledgerEntries.push({
                     sender_id: '00000000-0000-0000-0000-000000000001',
                     receiver_id: client_id,
                     amount: amount,
                     type: 'DISPUTE_REFUND',
                     idempotency_key: `dispute_refund_${job_id}_${Date.now()}`,
-                    note: `Phán quyết tranh chấp dự án "${job.title}": Hoàn ${amount.toLocaleString()} Token về ví Khách`
-                }]).catch(() => {});
+                    note: `Phán quyết tranh chấp dự án "${job.title}": Hoàn ${amount.toLocaleString('vi-VN')} Token về ví Khách`
+                });
             }
 
-            await supabase.from('milestones').update({ status: 'CANCELLED' }).eq('job_id', job_id).neq('status', 'PAID');
-            await supabase.from('jobs').update({ status: 'cancelled' }).eq('id', job_id);
+            const { error: mUpdErr } = await supabase.from('milestones').update({ status: 'CANCELLED' }).eq('job_id', job_id).neq('status', 'PAID');
+            if (mUpdErr) throw mUpdErr;
+            const { error: jUpdErr } = await supabase.from('jobs').update({ status: 'cancelled' }).eq('id', job_id);
+            if (jUpdErr) throw jUpdErr;
 
         } else if (winner === 'freelancer') {
             // Freelancer thắng: Ép giải ngân 100% tiền còn lại cho Freelancer
@@ -254,103 +291,120 @@ router.post('/api/admin/projects/resolve-dispute', async (req, res) => {
             verdictText = 'FREELANCER THẮNG (Ép giải ngân 100% tiền ký quỹ cho Freelancer)';
 
             if (amount > 0 && clientWallet) {
-                await supabase.from('wallets').update({
-                    locked_balance: clientWallet.locked_balance - amount
+                const { error: ucwErr } = await supabase.from('wallets').update({
+                    locked_balance: currentClientLocked - amount
                 }).eq('user_id', client_id);
+                if (ucwErr) throw new Error('Lỗi trừ quỹ Escrow ví Khách hàng: ' + ucwErr.message);
 
-                const currentFreeBalance = freeWallet ? freeWallet.balance : 0;
                 if (!freeWallet) {
-                    await supabase.from('wallets').insert([{ user_id: freelancer_id, balance: amount, locked_balance: 0 }]);
+                    const { error: ifwErr } = await supabase.from('wallets').insert([{ user_id: freelancer_id, balance: amount, locked_balance: 0 }]);
+                    if (ifwErr) throw new Error('Lỗi tạo ví Freelancer: ' + ifwErr.message);
                 } else {
-                    await supabase.from('wallets').update({ balance: currentFreeBalance + amount }).eq('user_id', freelancer_id);
+                    const { error: ufwErr } = await supabase.from('wallets').update({ balance: currentFreeBalance + amount }).eq('user_id', freelancer_id);
+                    if (ufwErr) throw new Error('Lỗi cộng ví Freelancer: ' + ufwErr.message);
                 }
 
-                // Ghi sổ cái Double-Entry Ledger
-                await supabase.from('wallet_ledger').insert([{
+                ledgerEntries.push({
                     sender_id: client_id,
                     receiver_id: freelancer_id,
                     amount: amount,
                     type: 'DISPUTE_RELEASE',
                     idempotency_key: `dispute_release_${job_id}_${Date.now()}`,
-                    note: `Phán quyết tranh chấp dự án "${job.title}": Giải ngân ${amount.toLocaleString()} Token cho Freelancer`
-                }]).catch(() => {});
-
-                // Đồng bộ Blockchain Sepolia nếu có cấu hình
-                if (blockchain.isConfigured()) {
-                    await blockchain.transferBalance(client_id, freelancer_id, amount).catch(() => {});
-                }
+                    note: `Phán quyết tranh chấp dự án "${job.title}": Giải ngân ${amount.toLocaleString('vi-VN')} Token cho Freelancer`
+                });
             }
 
-            await supabase.from('milestones').update({ status: 'PAID' }).eq('job_id', job_id).neq('status', 'PAID');
-            await supabase.from('jobs').update({ status: 'completed' }).eq('id', job_id);
+            const { error: mUpdErr } = await supabase.from('milestones').update({ status: 'PAID' }).eq('job_id', job_id).neq('status', 'PAID');
+            if (mUpdErr) throw mUpdErr;
+            const { error: jUpdErr } = await supabase.from('jobs').update({ status: 'completed' }).eq('id', job_id);
+            if (jUpdErr) throw jUpdErr;
 
         } else if (winner === 'split_50_50') {
             // Phán quyết hòa giải 50/50: Khách nhận 50%, Freelancer nhận 50%
             clientRefundAmount = Math.floor(amount / 2);
             freelancerPayoutAmount = amount - clientRefundAmount;
-            verdictText = `HÒA GIẢI 50/50 (Hoàn ${clientRefundAmount.toLocaleString()} Token cho Khách & Giải ngân ${freelancerPayoutAmount.toLocaleString()} Token cho Freelancer)`;
+            verdictText = `HÒA GIẢI 50/50 (Hoàn ${clientRefundAmount.toLocaleString('vi-VN')} Token cho Khách & Giải ngân ${freelancerPayoutAmount.toLocaleString('vi-VN')} Token cho Freelancer)`;
 
             if (amount > 0 && clientWallet) {
-                // Trừ toàn bộ số dư locked của Client
-                await supabase.from('wallets').update({
-                    locked_balance: clientWallet.locked_balance - amount,
-                    balance: clientWallet.balance + clientRefundAmount
+                const { error: ucwErr } = await supabase.from('wallets').update({
+                    locked_balance: currentClientLocked - amount,
+                    balance: currentClientBalance + clientRefundAmount
                 }).eq('user_id', client_id);
+                if (ucwErr) throw new Error('Lỗi cập nhật ví Khách hàng: ' + ucwErr.message);
 
-                const currentFreeBalance = freeWallet ? freeWallet.balance : 0;
                 if (!freeWallet) {
-                    await supabase.from('wallets').insert([{ user_id: freelancer_id, balance: freelancerPayoutAmount, locked_balance: 0 }]);
+                    const { error: ifwErr } = await supabase.from('wallets').insert([{ user_id: freelancer_id, balance: freelancerPayoutAmount, locked_balance: 0 }]);
+                    if (ifwErr) throw new Error('Lỗi tạo ví Freelancer: ' + ifwErr.message);
                 } else {
-                    await supabase.from('wallets').update({ balance: currentFreeBalance + freelancerPayoutAmount }).eq('user_id', freelancer_id);
+                    const { error: ufwErr } = await supabase.from('wallets').update({ balance: currentFreeBalance + freelancerPayoutAmount }).eq('user_id', freelancer_id);
+                    if (ufwErr) throw new Error('Lỗi cộng ví Freelancer: ' + ufwErr.message);
                 }
 
-                // Ghi sổ cái cho Khách
                 if (clientRefundAmount > 0) {
-                    await supabase.from('wallet_ledger').insert([{
+                    ledgerEntries.push({
                         sender_id: '00000000-0000-0000-0000-000000000001',
                         receiver_id: client_id,
                         amount: clientRefundAmount,
                         type: 'DISPUTE_SPLIT_REFUND',
                         idempotency_key: `split_refund_${job_id}_${Date.now()}`,
-                        note: `Phán quyết hòa giải 50/50: Hoàn ${clientRefundAmount.toLocaleString()} Token cho Khách`
-                    }]).catch(() => {});
+                        note: `Phán quyết hòa giải 50/50 dự án "${job.title}": Hoàn ${clientRefundAmount.toLocaleString('vi-VN')} Token cho Khách`
+                    });
                 }
 
-                // Ghi sổ cái cho Freelancer
                 if (freelancerPayoutAmount > 0) {
-                    await supabase.from('wallet_ledger').insert([{
+                    ledgerEntries.push({
                         sender_id: client_id,
                         receiver_id: freelancer_id,
                         amount: freelancerPayoutAmount,
                         type: 'DISPUTE_SPLIT_PAYOUT',
                         idempotency_key: `split_payout_${job_id}_${Date.now()}`,
-                        note: `Phán quyết hòa giải 50/50: Giải ngân ${freelancerPayoutAmount.toLocaleString()} Token cho Freelancer`
-                    }]).catch(() => {});
+                        note: `Phán quyết hòa giải 50/50 dự án "${job.title}": Giải ngân ${freelancerPayoutAmount.toLocaleString('vi-VN')} Token cho Freelancer`
+                    });
                 }
             }
 
-            await supabase.from('milestones').update({ status: 'PAID' }).eq('job_id', job_id).neq('status', 'PAID');
-            await supabase.from('jobs').update({ status: 'completed' }).eq('id', job_id);
+            const { error: mUpdErr } = await supabase.from('milestones').update({ status: 'PAID' }).eq('job_id', job_id).neq('status', 'PAID');
+            if (mUpdErr) throw mUpdErr;
+            const { error: jUpdErr } = await supabase.from('jobs').update({ status: 'completed' }).eq('id', job_id);
+            if (jUpdErr) throw jUpdErr;
         }
 
-        // Xóa hoặc lưu trạng thái đã giải quyết
+        // Ghi sổ cái Double-Entry Ledger an toàn (không crash nếu bảng hoặc khóa ngoại phụ có vấn đề)
+        for (const entry of ledgerEntries) {
+            await safeInsertWalletLedger(entry);
+        }
+
+        // Đồng bộ Blockchain Sepolia nếu có cấu hình (với Freelancer thắng hoặc Hòa giải)
+        if (freelancerPayoutAmount > 0) {
+            try {
+                if (blockchain.isConfigured()) {
+                    await blockchain.transferBalance(client_id, freelancer_id, freelancerPayoutAmount);
+                }
+            } catch (bcErr) {
+                console.warn('[Blockchain Sync Warning]:', bcErr.message);
+            }
+        }
+
+        // Xóa trạng thái tranh chấp đang chờ xử lý
         let disputes = getDisputes();
         if (disputes[job_id]) {
             delete disputes[job_id];
             saveDisputes(disputes);
         }
 
+        const adminNoteText = admin_note && admin_note.trim() ? ` Lý do Admin: ${admin_note.trim()}` : '';
+
         // Gửi Thông Báo Tới Cả 2 Bên
         await sendNotification(
             client_id,
             '⚖️ Phán quyết cuối cùng của Tòa án KGS Work',
-            `Dự án "${job.title}" đã được Admin phán quyết: ${verdictText}. ${clientRefundAmount > 0 ? `Ví bạn được cộng lại +${clientRefundAmount.toLocaleString()} Token.` : ''}`
+            `Dự án "${job.title}" đã được Admin phán quyết: ${verdictText}.${clientRefundAmount > 0 ? ` Ví bạn được cộng lại +${clientRefundAmount.toLocaleString('vi-VN')} Token.` : ''}${adminNoteText}`
         );
 
         await sendNotification(
             freelancer_id,
             '⚖️ Phán quyết cuối cùng của Tòa án KGS Work',
-            `Dự án "${job.title}" đã được Admin phán quyết: ${verdictText}. ${freelancerPayoutAmount > 0 ? `Ví bạn nhận được +${freelancerPayoutAmount.toLocaleString()} Token.` : ''}`
+            `Dự án "${job.title}" đã được Admin phán quyết: ${verdictText}.${freelancerPayoutAmount > 0 ? ` Ví bạn nhận được +${freelancerPayoutAmount.toLocaleString('vi-VN')} Token.` : ''}${adminNoteText}`
         );
 
         // Ghi Log Kiểm Toán
@@ -358,9 +412,9 @@ router.post('/api/admin/projects/resolve-dispute', async (req, res) => {
             module: 'DISPUTE',
             action: 'RESOLVE_DISPUTE',
             level: 'CRITICAL',
-            details: `Admin đã đưa ra phán quyết: [${verdictText}] cho dự án "${job.title}" (Tổng tiền tranh chấp: ${amount.toLocaleString()} Token)`,
+            details: `Admin đã đưa ra phán quyết: [${verdictText}] cho dự án "${job.title}" (Tổng tiền tranh chấp: ${amount.toLocaleString('vi-VN')} Token)`,
             user_id: '11111111-1111-1111-1111-111111111111',
-            user_email: 'admin@kgs work.vn',
+            user_email: 'admin@htwork.com',
             user_role: 'admin',
             metadata: {
                 job_id,
