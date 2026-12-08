@@ -1,3 +1,9 @@
+# Chặn đánh chỉ mục toàn site qua HTTP Header
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Robots-Tag = "noindex, nofollow, noarchive, nosnippet"
+
 # 1. Trang chủ chính (Landing Page dành cho khách vãng lai)
 [[redirects]]
   from = "/"
